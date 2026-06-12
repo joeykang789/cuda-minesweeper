@@ -88,6 +88,7 @@ class GPUMemoryPool:
         self.total_threads = total_threads
         self.max_cells = max_cells
         self.int_work_size = total_threads * max_cells * 4
+        self.inf_work_size = total_threads * max_cells * 4
         self.seen_work_size = total_threads * ((max_cells + 31) // 32) * 4
         self.results_size = total_threads * 4
         self._allocated = []
@@ -103,7 +104,7 @@ class GPUMemoryPool:
         self.d_work_qr = cuda_malloc(self.int_work_size)
         self.d_work_qc = cuda_malloc(self.int_work_size)
         self.d_work_all = cuda_malloc(self.int_work_size)
-        self.d_work_inf = cuda_malloc(self.int_work_size)
+        self.d_work_inf = cuda_malloc(self.inf_work_size)
         self.d_work_seen = cuda_malloc(self.seen_work_size)
         self._allocated.extend([
             self.d_work_revealed, self.d_work_flagged, self.d_work_mine_cells,
@@ -124,9 +125,18 @@ class GPUMemoryPool:
 
 def calc_gpu_threads(total_games, min_threads=64, max_threads_per_block=256, max_blocks=8192):
     threads_per_block = max_threads_per_block
-    needed_threads = (total_games + threads_per_block - 1) // threads_per_block * threads_per_block
-    needed_threads = max(min_threads, min(needed_threads, max_blocks * threads_per_block))
-    num_blocks = needed_threads // threads_per_block
+    # 向下取整到 threads_per_block 的倍数，确保不超过 total_games
+    num_blocks = max(1, total_games // threads_per_block)
+    # 如果有余数，增加一个 block
+    if total_games % threads_per_block != 0:
+        num_blocks += 1
+    # 但确保不超过 max_blocks
+    num_blocks = min(num_blocks, max_blocks)
+    # 最终 threads 不应该小于 min_threads
+    total_threads = num_blocks * threads_per_block
+    if total_threads < min_threads:
+        num_blocks = (min_threads + threads_per_block - 1) // threads_per_block
+        total_threads = num_blocks * threads_per_block
     return threads_per_block, num_blocks
 
 def run_super_merged_all(
@@ -141,14 +151,15 @@ def run_super_merged_all(
 
     lib = get_cuda_lib()
     lib.launch_super_merged_minesweeper_kernel.argtypes = [
-        ctypes.c_int, ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int,  # num_blocks, threads_per_block
+        ctypes.c_int,  # num_configs
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # rows, cols, mines
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # seeds, prefix_games, trials, offsets
+        ctypes.c_int,  # total_games
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # revealed, flagged, mine_cells
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # qr, qc, all, inf
+        ctypes.c_void_p,  # seen
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,  # out_win, out_steps, out_flags
     ]
     lib.launch_super_merged_minesweeper_kernel.restype = None
 
@@ -157,7 +168,9 @@ def run_super_merged_all(
     h_mines = np.array([cfg["mines"] for cfg in all_configs], dtype=np.int32)
     h_seeds = np.array([base_seed] * num_configs, dtype=np.int32)
     h_gpc = np.array([cfg["trials"] for cfg in all_configs], dtype=np.int32)
+    h_trials = h_gpc  # 每个配置的 trials
 
+    # h_offsets: 每个配置在 pool 中的起始偏移量（以 int32 为单位）
     h_offsets = np.zeros(num_configs, dtype=np.int32)
     h_offsets[0] = 0
     for i in range(1, num_configs):
@@ -172,6 +185,7 @@ def run_super_merged_all(
     d_mines = cuda_malloc(h_mines.nbytes)
     d_seeds = cuda_malloc(h_seeds.nbytes)
     d_prefix_games = cuda_malloc(h_prefix_games.nbytes)
+    d_trials = cuda_malloc(h_trials.nbytes)
     d_offsets = cuda_malloc(h_offsets.nbytes)
 
     cudart = get_cudart()
@@ -180,13 +194,14 @@ def run_super_merged_all(
     cudart.cudaMemcpy(ctypes.c_void_p(d_mines), h_mines.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_mines.nbytes), ctypes.c_int(1))
     cudart.cudaMemcpy(ctypes.c_void_p(d_seeds), h_seeds.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_seeds.nbytes), ctypes.c_int(1))
     cudart.cudaMemcpy(ctypes.c_void_p(d_prefix_games), h_prefix_games.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_prefix_games.nbytes), ctypes.c_int(1))
+    cudart.cudaMemcpy(ctypes.c_void_p(d_trials), h_trials.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_trials.nbytes), ctypes.c_int(1))
     cudart.cudaMemcpy(ctypes.c_void_p(d_offsets), h_offsets.ctypes.data_as(ctypes.c_void_p), ctypes.c_size_t(h_offsets.nbytes), ctypes.c_int(1))
 
     lib.launch_super_merged_minesweeper_kernel(
-        nb, tpb,
+        nb, tpb,  # 注意：calc_gpu_threads 返回 (threads_per_block, num_blocks)，CUDA 是 <<<grid_dim, block_dim>>>
         num_configs,
         ctypes.c_void_p(d_rows), ctypes.c_void_p(d_cols), ctypes.c_void_p(d_mines),
-        ctypes.c_void_p(d_seeds), ctypes.c_void_p(d_prefix_games), ctypes.c_void_p(d_offsets),
+        ctypes.c_void_p(d_seeds), ctypes.c_void_p(d_prefix_games), ctypes.c_void_p(d_trials), ctypes.c_void_p(d_offsets),
         total_games,
         ctypes.c_void_p(gpu_pool.d_work_revealed),
         ctypes.c_void_p(gpu_pool.d_work_flagged),

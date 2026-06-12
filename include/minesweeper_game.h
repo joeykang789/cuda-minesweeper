@@ -192,16 +192,16 @@ __device__ __forceinline__ int infer_all_sh_iterative(int rows, int cols,
 __device__ __forceinline__ int ai_choose_sh(int rows, int cols,
                                               int* revealed, int* flagged,
                                               const int* mine_cells,
-                                              int* work_buf, int* out_cell,
+                                              int* work_buf, int* mine_buf,
+                                              int* out_cell,
                                               uint32_t* seen) {
-    // 使用迭代版本进行多轮推理
     int result = infer_all_sh_iterative(rows, cols, revealed, flagged, mine_cells,
-                                        work_buf, work_buf + 256, seen);
+                                        work_buf, mine_buf, seen);
     int mine_count = result >> 16;
     int safe_count = result & 0xFFFF;
 
     for (int i = 0; i < mine_count; i++) {
-        int mi = work_buf[256 + i];
+        int mi = mine_buf[i];
         if (!flagged[mi]) { *out_cell = mi; return 0; }
     }
 
@@ -210,9 +210,9 @@ __device__ __forceinline__ int ai_choose_sh(int rows, int cols,
         if (!revealed[si]) { *out_cell = si; return 1; }
     }
 
-    // Collect boundary cells (hidden neighbors of revealed cells)
+    int total = rows * cols;
     int cand_count = 0;
-    int total_words = (rows * cols + 31) / 32;
+    int total_words = (total + 31) / 32;
     for (int w = 0; w < total_words; w++) seen[w] = 0;
 
     for (int r = 0; r < rows; r++) {
@@ -233,7 +233,6 @@ __device__ __forceinline__ int ai_choose_sh(int rows, int cols,
         }
     }
 
-    // Estimate probability only for boundary candidates
     int best = -1;
     float min_p = 1.0f;
 
@@ -264,7 +263,7 @@ __device__ __forceinline__ int ai_choose_sh(int rows, int cols,
         }
 
         float p = cnt > 0 ? max(0.0f, min(1.0f, sum / cnt)) : 0.5f;
-        if (p < min_p - 1e-9f) { min_p = p; best = i; }
+        if (p < min_p) { min_p = p; best = i; }
     }
     *out_cell = best;
     return 1;
@@ -293,7 +292,7 @@ __device__ __forceinline__ int run_one_game_sh(int rows, int cols, int mines, in
     while (!done && steps < limit) {
         int target = -1;
         int action = ai_choose_sh(rows, cols, w_revealed, w_flagged, w_mines,
-                                   w_inf, &target, w_seen);
+                                   w_inf, w_all, &target, w_seen);
         if (target < 0 || target >= total) break;
 
         if (action == 0) {
@@ -308,6 +307,7 @@ __device__ __forceinline__ int run_one_game_sh(int rows, int cols, int mines, in
                 if (safe_remaining == 0) { done = 1; won = 1; }
             }
         }
+        if (done) break;
         steps++;
     }
     *out_steps = steps;

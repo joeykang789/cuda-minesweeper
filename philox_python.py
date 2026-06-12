@@ -63,24 +63,32 @@ class PhiloxRNG:
         self._philox_round(ctr, key)
         return ctr[0]
 
-    def rand(self, max_val: int) -> int:
-        """生成 [0, max_val) 范围内的随机整数"""
+    def rand(self, max_val: int, counter: int = None) -> int:
+        """生成 [0, max_val) 范围内的随机整数
+        如果指定counter，使用固定counter模式（与CUDA兼容）
+        否则使用self.counter（递增模式，向后兼容）
+        """
         if max_val <= 1:
             return 0
 
         threshold = ((0xFFFFFFFF // max_val) * max_val) & 0xFFFFFFFF
 
-        # 最多重试5次
-        for attempt in range(5):
+        if counter is not None:
+            for attempt in range(5):
+                val = self.philox_hash(self.seed, counter + attempt)
+                if val < threshold:
+                    return val % max_val
+            val = self.philox_hash(self.seed, counter + 5)
+            return val % max_val
+        else:
+            for attempt in range(5):
+                val = self.philox_hash(self.seed, self.counter)
+                self.counter += 1
+                if val < threshold:
+                    return val % max_val
             val = self.philox_hash(self.seed, self.counter)
             self.counter += 1
-            if val < threshold:
-                return val % max_val
-
-        # 备用方案
-        val = self.philox_hash(self.seed, self.counter)
-        self.counter += 1
-        return val % max_val
+            return val % max_val
 
     def randrange(self, start: int, stop: int = None) -> int:
         """randrange(start, stop) 或 randrange(stop)"""
@@ -104,11 +112,17 @@ class PhiloxRNG:
             pool[j] = pool[n - i - 1]
         return result
 
-    def shuffle(self, x: List) -> None:
-        """原地洗牌 - Fisher-Yates"""
+    def shuffle(self, x: List, base_counter: int = None) -> None:
+        """原地洗牌 - Fisher-Yates
+        与CUDA的philox_shuffle兼容：使用base_counter + (n-1-i)作为counter
+        """
         n = len(x)
         for i in range(n - 1, 0, -1):
-            j = self.randrange(i + 1)
+            if base_counter is not None:
+                counter = base_counter + (n - 1 - i)
+                j = self.rand(i + 1, counter=counter)
+            else:
+                j = self.randrange(i + 1)
             x[i], x[j] = x[j], x[i]
 
     def choice(self, seq: List):
